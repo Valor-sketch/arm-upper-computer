@@ -85,12 +85,14 @@ class Session:
         st = self.tp.latest
         return {
             'alive': self.tp.is_alive(ALIVE_MS),
+            'age_ms': self.tp.rx_age_ms(),          # 唯一真相：距上一帧 STATE 多久
             'sent': self.n_sent,
             'rx': self.tp.n_state,
             'crc': self.tp.parser.n_crc_err,
             'garbage': self.tp.parser.n_garbage,
             'seq_echo': st['seq'] if st else None,
             'state': STATE_NAMES.get(st['state'], '?') if st else '--',
+            'err': st['err'] if st else None,
             'q_actual_rad': st['q_rad'] if st else None,
             'error': self.tx_error or self.tp.rx_error,
         }

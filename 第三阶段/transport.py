@@ -76,6 +76,12 @@ class Transport:
     def is_alive(self, timeout_ms=100):
         return self.last_rx > 0 and (time.monotonic() - self.last_rx) * 1000 < timeout_ms
 
+    def rx_age_ms(self):
+        """距上一次收到 STATE 多少毫秒；一帧都没收到过返回 None。"""
+        if self.last_rx <= 0:
+            return None
+        return (time.monotonic() - self.last_rx) * 1000.0
+
     def close(self):
         self._stop.set()
         self._th.join(timeout=0.5)
