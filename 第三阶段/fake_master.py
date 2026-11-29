@@ -17,18 +17,21 @@ import protocol as P
 
 class FakeMaster:
     def __init__(self, link, drop_every=0, corrupt_every=0, garbage_every=0,
-                 latency_ms=0.0, seed=1):
+                 latency_ms=0.0, seed=1, follow_rate_dps=0.0):
         self.link = link
         self.drop_every = drop_every
         self.corrupt_every = corrupt_every
         self.garbage_every = garbage_every
         self.latency_ms = latency_ms
+        self.follow_rate_dps = follow_rate_dps   # >0 时实际角以这个速度追目标角
         self.silent = False            # 置 True 模拟掉线
         self.rng = random.Random(seed)
 
         self.parser = P.FrameParser()
-        self.q = [0.0] * 6             # 当前关节角（度）
+        self.q = [0.0] * 6             # 目标关节角（度）
+        self.q_actual = [0.0] * 6      # 实际关节角（度），STATE 回传的是它
         self.qd = [0.0] * 6
+        self._last_t = None
         self.mode = P.MODE_IDLE
         self.state = 0x00              # 0=IDLE 1=READY 2=MOVING 3=FAULT
         self.err = 0
@@ -71,9 +74,23 @@ class FakeMaster:
         self.q = d["q_deg"]
         self.qd = d["qd_deg"]
         self.state = 0x02 if d["mode"] != P.MODE_IDLE else 0x01
+        self._follow()
         if self.latency_ms:
             time.sleep(self.latency_ms / 1000.0)
         self._reply(d["seq"])
+
+    def _follow(self):
+        """实际角按 follow_rate_dps 追目标角；为 0 时瞬间到位（等价旧行为）"""
+        now = time.monotonic()
+        dt = 0.0 if self._last_t is None else now - self._last_t
+        self._last_t = now
+        if self.follow_rate_dps <= 0 or dt <= 0:
+            self.q_actual = list(self.q)
+            return
+        step = self.follow_rate_dps * dt
+        for i in range(6):
+            d = self.q[i] - self.q_actual[i]
+            self.q_actual[i] += max(-step, min(step, d))
 
     def _on_traj(self, payload):
         self.traj = P.unpack_traj(payload)
@@ -88,7 +105,7 @@ class FakeMaster:
         t_us = int((time.monotonic() - self._t0) * 1e6) & 0xFFFFFFFF
         frame = bytearray(P.pack_state(
             self.state, self.err, seq_echo, t_us,
-            [x * 3.141592653589793 / 180.0 for x in self.q],
+            [x * 3.141592653589793 / 180.0 for x in self.q_actual],
             [x * 3.141592653589793 / 180.0 for x in self.qd],
             [0.4, 0.5, 0.3, 0.2, 0.2, 0.1], 24.6,
         ))
