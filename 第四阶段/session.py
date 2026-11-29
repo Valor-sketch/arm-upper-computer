@@ -3,6 +3,7 @@
 对界面来说两者没有区别——所以没有硬件也能把界面做完。
 发：200 Hz 后台线程；收：Transport 自己的线程。
 """
+import math
 import threading
 import time
 
@@ -14,6 +15,7 @@ from transport import Transport
 
 SEND_HZ = 200
 STATE_NAMES = {0: 'IDLE', 1: 'READY', 2: 'MOVING', 3: 'FAULT'}
+ALIVE_MS = 100          # 和主站看门狗一致：100 ms 没有 STATE 就算掉线
 
 
 class Session:
@@ -30,18 +32,32 @@ class Session:
         self.tp = Transport(self.link)
 
         self.n_sent = 0
-        self._target = [0.0] * 6
+        self._target = None                    # 未设置前一帧都不发
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self.tx_error = None
         self._th = threading.Thread(target=self._loop, daemon=True)
 
-    def start(self):
+    def start(self, q0_rad=None):
+        """q0_rad：第一帧要发的目标。给了才启动发送线程。
+
+        不先设目标就启动，会先发出若干帧"全零关节角"——真机会朝零位全速运动。
+        """
+        if q0_rad is not None:
+            self.set_target(q0_rad)
+        elif self._target is None:
+            raise ValueError('start() 必须先给 q0_rad，否则首帧目标是零位')
         self._th.start()
         return self
 
     def set_target(self, q_rad):
+        q = [float(v) for v in q_rad]
+        if len(q) != 6:
+            raise ValueError(f'关节角要有 6 个，收到 {len(q)} 个')
+        if not all(math.isfinite(v) for v in q):
+            raise ValueError('关节角里有 NaN 或 inf，拒绝下发')
         with self._lock:
-            self._target = list(q_rad)
+            self._target = q
 
     def _loop(self):
         period = 1.0 / SEND_HZ
@@ -49,9 +65,13 @@ class Session:
         while not self._stop.is_set():
             with self._lock:
                 q = self._target
+            if q is None:
+                time.sleep(period)
+                continue
             try:
                 self.tp.send_cmd(q)
-            except Exception:
+            except Exception as e:
+                self.tx_error = f'发送线程停止：{e}'
                 break
             self.n_sent += 1
             nxt += period
@@ -64,19 +84,21 @@ class Session:
     def snapshot(self):
         st = self.tp.latest
         return {
-            'alive': self.tp.is_alive(200),
+            'alive': self.tp.is_alive(ALIVE_MS),
             'sent': self.n_sent,
-            'rx': self.tp.n_rx,
+            'rx': self.tp.n_state,
             'crc': self.tp.parser.n_crc_err,
             'garbage': self.tp.parser.n_garbage,
             'seq_echo': st['seq'] if st else None,
             'state': STATE_NAMES.get(st['state'], '?') if st else '--',
             'q_actual_rad': st['q_rad'] if st else None,
+            'error': self.tx_error or self.tp.rx_error,
         }
 
     def close(self):
         self._stop.set()
-        self._th.join(timeout=0.5)
+        if self._th.ident is not None:         # start() 没调用过就不能 join
+            self._th.join(timeout=0.5)
         self.tp.close()
         if self.master:
             self.master.stop()

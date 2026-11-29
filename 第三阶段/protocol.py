@@ -35,6 +35,8 @@ _STATE = struct.Struct("<BBHI6f6f6hH15x")  # 85 字节
 _TRAJ_HEAD = struct.Struct("<IIH")
 _HDR = struct.Struct("<BBH")             # ver, type, len
 
+_KNOWN_TYPES = frozenset({0x01, 0x02, 0x03, 0x04})   # CMD / STATE / TRAJ / EVENT
+
 
 # ---------- CRC-16/CCITT-FALSE ----------
 def _make_table():
@@ -89,7 +91,8 @@ class FrameParser:
             if len(self.buf) < 6:
                 break
             ver, ftype, ln = _HDR.unpack_from(self.buf, 2)
-            if ver != VER or ln > MAX_PAYLOAD:
+            # ftype 白名单把"payload 里恰好出现 A5 5A"的伪帧头再过滤掉大半
+            if ver != VER or ftype not in _KNOWN_TYPES or ln > MAX_PAYLOAD:
                 self.n_garbage += 1
                 del self.buf[0]
                 continue
@@ -132,13 +135,18 @@ def unpack_cmd(payload):
 
 
 # ---------- STATE (主站 -> PC) ----------
+def _clamp_int(v, lo, hi):
+    return max(lo, min(hi, int(round(v))))
+
+
 def pack_state(state, err, seq_echo, t_us, q_rad, qd_rad_s, cur_a, vbus_v):
     payload = _STATE.pack(
         state & 0xFF, err & 0xFF, seq_echo & 0xFFFF, t_us & 0xFFFFFFFF,
         *[math.degrees(v) for v in q_rad],
         *[math.degrees(v) for v in qd_rad_s],
-        *[int(round(c * 100)) for c in cur_a],
-        int(round(vbus_v * 100)),
+        # int16 是 ±327.67 A，u16 是 0~655.35 V；夹住而不是 struct.error
+        *[_clamp_int(c * 100, -32768, 32767) for c in cur_a],
+        _clamp_int(vbus_v * 100, 0, 65535),
     )
     return build_frame(TYPE_STATE, payload)
 
@@ -193,4 +201,5 @@ def unpack_event(payload):
 
 
 def payload_size(ftype):
+    """定长帧的 payload 字节数；TRAJ 是变长的，返回 None。"""
     return {TYPE_CMD: 88, TYPE_STATE: 85, TYPE_EVENT: 4}.get(ftype)

@@ -8,6 +8,7 @@
 零件自己不会动，是它两端的关节点在动。
 """
 import numpy as np
+from functools import lru_cache
 
 import _paths  # noqa: F401
 
@@ -123,12 +124,15 @@ def face_colors(palette):
     return cols
 
 
-# 假光源放在相机附近（azim≈-62, elev≈20 的方向），这样朝着我们的面自然最亮。
+# 假光源固定在"默认视角"附近（azim≈-62, elev≈20），不随相机转。
+# 这是刻意的简化：真正的光照要跟相机走，但 matplotlib 没有光照模型，
+# 每次转视角都重算 90 个面的颜色不值得。转到背面时明暗不会跟着变，属已知取舍。
 # 用 abs() 是因为各个基本体的多边形绕向不统一，取绝对值才对正反面都成立。
 _LIGHT = np.array([0.45, -0.85, 0.35])
 _LIGHT = _LIGHT / np.linalg.norm(_LIGHT)
 
 
+@lru_cache(maxsize=32)
 def _rgb(c):
     c = c.lstrip('#')
     return np.array([int(c[i:i + 2], 16) / 255.0 for i in (0, 2, 4)])

@@ -105,6 +105,7 @@ btn_port = Button(fig.add_axes([0.040, 0.450, 0.190, 0.036]), '端口：假主�
 btn_conn = Button(fig.add_axes([0.245, 0.450, 0.120, 0.036]), '连 接')
 
 note = fig.text(0.36, 0.965, '', fontsize=11, color='#c53030', va='center')
+conn = fig.text(0.045, 0.965, '未连接', fontsize=9.5, color='#718096', va='center')
 hint = fig.text(0.36, 0.012, '', fontsize=8, color='#718096', va='bottom')
 
 lbl2 = fig.text(0.030, 0.105, '链路\n发送/接收\nCRC/垃圾\n回带seq/主站\n关节最大差',
@@ -161,6 +162,21 @@ def show_actual(on):
     blocks_a.set_visible(on and b)
 
 
+def send(q, allow=True):
+    """真正下发。allow=False 时**不发**，主站继续保持上一目标（STREAM 语义）。
+
+    超软限位的解一律不下发——界面上那行红字不是提示，是拦截。
+    """
+    if _state['sess'] is None:
+        return False
+    if not allow:
+        _state['holding'] = True
+        return False
+    _state['sess'].set_target(q)
+    _state['holding'] = False
+    return True
+
+
 def draw_pose(T):
     sols = _state['sols']
     tgt.set_data_3d([T[0, 3]], [T[1, 3]], [T[2, 3]])
@@ -189,22 +205,21 @@ def draw_pose(T):
 
     dp, da = pose_error(fkine(q), T)
     n_ok = sum(1 for s in sols if in_limit(s))
+    over = not in_limit(q)                       # 这组解超软限位 —— 会拦住下发
+    singular = abs(VALS['pose'][4]) > 88.0
     msg = f'{len(sols)} 组解，其中 {n_ok} 组在软限位内'
-    bad = not in_limit(q)
-    if bad:
-        msg += '　·　当前这组超限，真机上不能用'
-    if abs(VALS['pose'][4]) > 88.0:
+    if over:
+        msg += '　·　当前这组超限，已停止下发'
+    if singular:
         msg += '　·　仰角接近 ±90°：方位角与自转都变成绕竖直轴转'
-        bad = True
     note.set_text(msg)
-    note.set_color('#c53030' if bad else '#2f855a')
+    note.set_color('#c53030' if (over or singular) else '#2f855a')
 
     ang = ' '.join(f'{v / DEG:6.1f}' for v in q)
-    info.set_text(f'{len(sols)} / {_state["idx"] + 1}of{len(sols)}\n'
+    info.set_text(f'{_state["idx"] + 1} / {len(sols)}\n'
                   f'{dp:9.6f} mm\n{da / DEG:9.6f} °\n{ang}')
 
-    if _state['sess']:
-        _state['sess'].set_target(q)
+    send(q, allow=not over)
     fig.canvas.draw_idle()
 
 
@@ -236,7 +251,7 @@ def draw_joint(q):
         note.set_color('#2b6cb0')
 
     if _state['sess']:
-        _state['sess'].set_target(q)
+        send(q, allow=True)
     fig.canvas.draw_idle()
 
 
@@ -247,7 +262,9 @@ def update():
         _state['sols'] = sols
         if sols:
             best = pick_nearest(sols, _state['q'], Q_LIMIT)
-            _state['idx'] = sols.index(best) if best in sols else 0
+            # 用身份比较找下标：pick_nearest 返回的是原列表里的同一个对象。
+            # 不能用 sols.index(best)——将来若返回拷贝，numpy 数组 == 会抛 ValueError
+            _state['idx'] = next((i for i, s in enumerate(sols) if s is best), 0)
         else:
             _state['idx'] = 0
         draw_pose(T)
@@ -275,6 +292,9 @@ def apply_mode(m):
         s.ax.set_xlim(lo, hi)
         s.set_val(VALS[m][i])
     _state['busy'] = False
+    # set_val 会把值夹到滑块自己的范围里；不读回来，VALS 和界面就会不一致
+    # （典型表现：滑块显示 -90，实际下发 -95）
+    VALS[m] = [s.val for s in sliders]
 
     btn_mode.label.set_text('模式：姿态' if m == 'pose' else '模式：关节')
     btn_home.label.set_text('回默认位姿' if m == 'pose' else '全部归零')
@@ -326,14 +346,16 @@ def toggle_conn(_=None):
         tip_a.set_data_3d([], [], [])
         show_actual(False)
         info2.set_text('OFFLINE\n0 / 0\n0 / 0\n-- / --\n--')
-        note.set_text('已断开')
-        note.set_color('#718096')
-        fig.canvas.draw_idle()
+        conn.set_text('未连接')
+        conn.set_color('#718096')
+        update()                          # 把顶部提示还给解信息
         return
 
     port = PORTS[_state['port_idx']]
     try:
-        sess = Session(port).start()
+        # 关键是 start(q)：目标必须在发送线程起来之前就设好，
+        # 否则头几帧发的是"全零关节角"，真机会朝零位冲过去
+        sess = Session(port).start(_state['q'])
     except Exception as e:
         note.set_text(f'连不上：{e}')
         note.set_color('#c53030')
@@ -341,10 +363,10 @@ def toggle_conn(_=None):
         return
 
     _state['sess'] = sess
-    sess.set_target(_state['q'])
     btn_conn.label.set_text('断 开')
-    note.set_text('已连接' + ('（假主站）' if port is None else f'（{port}）'))
-    note.set_color('#2f855a')
+    conn.set_text('已连接 · ' + ('假主站' if port is None else str(port)))
+    conn.set_color('#2f855a')
+    update()
     fig.canvas.draw_idle()
 
 
@@ -372,6 +394,9 @@ def on_tick(_evt=None):
     dm = '--' if dmax is None else f'{dmax:.2f} °'
     info2.set_text(f'{alive}\n{s["sent"]} / {s["rx"]}\n'
                    f'{s["crc"]} / {s["garbage"]}\n{seq} / {s["state"]}\n{dm}')
+    if s.get('error'):                 # 收发线程异常退出 —— 必须让人看见，不能静默
+        note.set_text(s['error'])
+        note.set_color('#c53030')
     fig.canvas.draw_idle()
 
 
@@ -389,6 +414,7 @@ def reset(_=None):
     for i, s in enumerate(sliders):
         s.set_val(VALS[_state['mode']][i])
     _state['busy'] = False
+    VALS[_state['mode']] = [s.val for s in sliders]
     update()
 
 
