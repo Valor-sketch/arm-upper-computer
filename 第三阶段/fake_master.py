@@ -17,13 +17,16 @@ import protocol as P
 
 class FakeMaster:
     def __init__(self, link, drop_every=0, corrupt_every=0, garbage_every=0,
-                 latency_ms=0.0, seed=1, follow_rate_dps=0.0):
+                 latency_ms=0.0, seed=1, follow_rate_dps=0.0, state_hz=0.0):
         self.link = link
         self.drop_every = drop_every
         self.corrupt_every = corrupt_every
         self.garbage_every = garbage_every
         self.latency_ms = latency_ms
         self.follow_rate_dps = follow_rate_dps   # >0 时实际角以这个速度追目标角
+        # >0 时 STATE 按这个频率发（和 CMD 节奏解耦）；0 = 收到一帧 CMD 就回一帧
+        self.state_hz = state_hz
+        self._next_state_t = 0.0
         self.silent = False            # 置 True 模拟掉线
         self.rng = random.Random(seed)
 
@@ -42,15 +45,35 @@ class FakeMaster:
         self._t0 = time.monotonic()
         self._stop = threading.Event()
         self._th = threading.Thread(target=self._run, daemon=True)
+        self._th_state = None
+        self._last_seq = 0
 
     # ---------- 控制 ----------
     def start(self):
         self._th.start()
+        if self.state_hz > 0:
+            # STATE 走自己的节拍，不等 CMD —— 这才是真固件该有的样子
+            self._th_state = threading.Thread(target=self._state_loop, daemon=True)
+            self._th_state.start()
         return self
 
     def stop(self):
         self._stop.set()
         self._th.join(timeout=0.5)
+        if self._th_state is not None:
+            self._th_state.join(timeout=0.5)
+
+    def _state_loop(self):
+        period = 1.0 / self.state_hz
+        nxt = time.monotonic()
+        while not self._stop.is_set():
+            nxt += period
+            sleep = nxt - time.monotonic()
+            if sleep > 0:
+                time.sleep(sleep)
+            if self._stop.is_set():
+                break
+            self._reply(self._last_seq)
 
     # ---------- 主循环 ----------
     def _run(self):
@@ -77,7 +100,10 @@ class FakeMaster:
         self._follow()
         if self.latency_ms:
             time.sleep(self.latency_ms / 1000.0)
-        self._reply(d["seq"])
+        self._last_seq = d["seq"]
+        if self.state_hz <= 0:
+            # 老行为：收到一帧回一帧（test_link.py 的 1:1 断言靠它）
+            self._reply(d["seq"])
 
     def _follow(self):
         """实际角按 follow_rate_dps 追目标角；为 0 时瞬间到位（等价旧行为）"""

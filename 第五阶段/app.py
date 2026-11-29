@@ -97,7 +97,7 @@ _state = {'mode': 'pose', 'sols': [], 'idx': 0, 'q': np.zeros(6),
           'hold': '', 'notice': '', 'warn': False, 'paused': False, 'limited': False, 'health': None}
 
 guard = Guard()                     # 每一条下发前都过它
-mon = Monitor(timeout_ms=100)       # 看门狗：100 ms 没 STATE 就判掉线
+mon = Monitor(timeout_ms=150)       # 主站 50 Hz 回 STATE；150 ms = 连续丢 7~8 帧才报警
 
 sliders = []
 for i in range(6):

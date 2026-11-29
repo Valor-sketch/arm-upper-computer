@@ -47,7 +47,13 @@ class Health:
 
 
 class Monitor:
-    def __init__(self, timeout_ms=100):
+    def __init__(self, timeout_ms=150):
+        """timeout_ms：多久没收到 STATE 判掉线。
+
+        150 ms 是配着"主站 50 Hz 回 STATE"定的：连续丢 7~8 帧才报警。
+        取 100 ms 的话丢 4 帧就误报，WiFi 偶尔抖一下 50 ms 就够了 —— 看门狗不是越小越好：
+        误报一次，用户就会开始无视那个红字。
+        """
         self.timeout_ms = timeout_ms
         self.last_ok = None
         self.seen = False          # 有没有收到过第一帧 STATE

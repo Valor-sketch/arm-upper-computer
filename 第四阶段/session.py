@@ -14,8 +14,11 @@ from fake_master import FakeMaster
 from transport import Transport
 
 SEND_HZ = 200
+STATE_HZ = 50           # 主站回 STATE 的频率：显示 16 Hz、看门狗 100+ ms，50 Hz 很够
 STATE_NAMES = {0: 'IDLE', 1: 'READY', 2: 'MOVING', 3: 'FAULT'}
-ALIVE_MS = 100          # 和主站看门狗一致：100 ms 没有 STATE 就算掉线
+# 看门狗：50 Hz 下 150 ms = 连续丢 7~8 帧才判掉线。取 100 ms 的话丢 4 帧就误报，
+# WiFi 偶尔抖 50 ms 就够了——所以不是越小越好。
+ALIVE_MS = 150
 
 
 class Session:
@@ -24,7 +27,7 @@ class Session:
         self.baud = baud
         if port is None:                       # 假主站
             pa, pb = L.pipe_pair()
-            self.master = FakeMaster(pb, follow_rate_dps=150).start()
+            self.master = FakeMaster(pb, follow_rate_dps=150, state_hz=STATE_HZ).start()
             self.link = pa
         else:                                  # 真串口
             self.master = None

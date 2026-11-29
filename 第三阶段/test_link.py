@@ -105,6 +105,24 @@ ports = L.list_ports()
 print(f"  本机串口: {ports if ports else '（无）'}")
 check("端口枚举不报错", isinstance(ports, list))
 
+# ---------- 8. STATE 与 CMD 解耦（主站按自己的节拍回）----------
+pa, pb = L.pipe_pair()
+m2 = FakeMaster(pb, state_hz=50).start()
+tp2 = Transport(pa)
+t0 = time.monotonic()
+for i in range(1000):
+    tp2.send_cmd([0.0] * 6)
+    time.sleep(0.005)                       # 约 200 Hz 发 1 秒
+dt2 = time.monotonic() - t0
+time.sleep(0.1)
+hz_state = m2.n_state / dt2
+hz_cmd = m2.n_cmd / dt2
+check("STATE 频率 ≈ 50 Hz（40~60）", 40 <= hz_state <= 60, f"{hz_state:.1f} Hz")
+check("CMD 频率 ≈ 200 Hz（150~250）", 150 <= hz_cmd <= 250, f"{hz_cmd:.1f} Hz")
+check("STATE 帧数明显少于 CMD 帧数", m2.n_state < m2.n_cmd / 2,
+      f"CMD {m2.n_cmd} / STATE {m2.n_state} 用时 {dt2:.2f}s")
+tp2.close(); m2.stop()
+
 # ---------- 汇总 ----------
 print(f"\n通过 {_passed} 项")
 if _failed:
