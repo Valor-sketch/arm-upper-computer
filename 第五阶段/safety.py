@@ -73,6 +73,27 @@ def out_of_limit(q_rad):
     return None
 
 
+def clamp_limit(q_rad):
+    """把姿态夹进软限位，返回 (夹过的姿态, 是否被夹过)。
+
+    用在"刚连上"的那一刻：如果当前这组解是超限的，直接拿它当首帧目标会触发限位闸，
+    而这时的上一帧还什么都不存在（`_sent` 为 None），结果是一帧都发不出去，
+    界面永远停在"等主站第一帧"。夹一下就能正常建链。
+    """
+    v = _finite6(q_rad)
+    if v is None:
+        return [0.0] * 6, True
+    out, changed = [], False
+    for i in range(6):
+        d = v[i] / DEG
+        lo, hi = Q_LIMIT[i]
+        dc = min(max(d, lo), hi)
+        if dc != d:
+            changed = True
+        out.append(dc * DEG)
+    return out, changed
+
+
 JNAME = ['1', '2', '3', '4', '5', '6']
 
 
@@ -90,7 +111,10 @@ class Guard:
         self.hold_reason = ''       # 为什么现在停着不发
 
     def reset(self, q0=None):
-        self.last = None if q0 is None else [float(v) for v in q0]
+        # 基准必须自己校验一遍：如果这里进了 NaN，后面每一帧的 jump 都是 NaN，
+        # NaN 比不过阈值就会一路走"削"的分支，把 NaN 原样发出去。
+        v = None if q0 is None else _finite6(q0)
+        self.last = v
         self.hold_reason = ''
 
     def filter(self, q_target):
@@ -120,12 +144,19 @@ class Guard:
 
         # 按上限削：把最大那个关节压到 step_limit，其余按比例
         k = self.step_limit / jump
-        q = [self.last[i] + (q[i] - self.last[i]) * k for i in range(6)]
-        self.last = list(q)
+        lim = [self.last[i] + (q[i] - self.last[i]) * k for i in range(6)]
+
+        # 削完再验一次。k 如果因为浮点意外变成 NaN/inf，这里能拦住，
+        # 不至于把坏值当成"正常下发"放出去。
+        if _finite6(lim) is None:
+            self.hold_reason = '限速计算得到非有限值，已停止下发'
+            return Verdict(False, self.hold_reason)
+
+        self.last = list(lim)
 
         if jump > self.hard:
             secs = jump / (self.step_limit * SEND_HZ)
             self.hold_reason = f'目标还差 {jump:.0f}°，以最大速度前往（约 {secs:.1f} 秒）'
         else:
             self.hold_reason = ''
-        return Verdict(True, self.hold_reason, q, limited=True)
+        return Verdict(True, self.hold_reason, lim, limited=True)

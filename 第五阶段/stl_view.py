@@ -55,18 +55,31 @@ def _read_ascii(raw):
         if s.startswith('vertex'):
             p = s.split()
             xs.append([float(p[1]), float(p[2]), float(p[3])])
+    if not xs:
+        raise ValueError(
+            '按 ASCII 解析后一个三角面都没有：这个文件可能其实是二进制 STL，'
+            '或者头部被改坏了（二进制 STL 的 80 字节头 + 面数是固定布局）')
     if len(xs) % 3:
         raise ValueError('ASCII STL 的顶点数不是 3 的倍数')
     return np.array(xs, dtype=np.float64).reshape(-1, 3, 3)
 
 
 def load_stl(path):
-    """读一个 STL，返回 (N,3,3) 三角形数组，单位 mm。自动识别二进制/ASCII。"""
+    """读一个 STL，返回 (N,3,3) 三角形数组，单位 mm。自动识别二进制/ASCII。
+
+    判定顺序很重要：**先按长度判二进制，再看是不是 ASCII**。
+    反过来会把"80 字节头刚好以 solid 开头"的二进制 STL 当成 ASCII 去逐行解析，
+    顶点全错、模型渲染成一团——Fusion 等工具导出的二进制 STL 经常是这样开头的。
+    """
     with open(path, 'rb') as f:
         raw = f.read()
-    if raw[:5].lower() == b'solid' and b'vertex' in raw[:2000]:
+    if len(raw) >= 84:
+        n = int(np.frombuffer(raw[80:84], dtype='<u4')[0])
+        if n > 0 and len(raw) == 84 + n * 50:
+            return _read_binary(raw)
+    if raw[:5].lower() == b'solid':
         return _read_ascii(raw)
-    return _read_binary(raw)
+    return _read_binary(raw)   # 长度对不上又没有 solid 头：按二进制硬读，报错更明确
 
 
 def frames(q):
@@ -84,6 +97,7 @@ class Model:
                 f'找不到模型目录：{folder}\n'
                 '请把 link0.stl … link6.stl 放进这个目录（见 stl_view.py 顶部说明）')
         self.parts = []
+        self._cache = None
         for k in range(7):
             p = os.path.join(folder, f'link{k}.stl')
             if not os.path.isfile(p):
@@ -97,7 +111,15 @@ class Model:
         return sum(self.n_tris())
 
     def build(self, q, warm=False):
-        """q: 6 个关节角(rad)。返回 (polys, colors)，与 shapes.build() 同接口。"""
+        """q: 6 个关节角(rad)。返回 (polys, colors)，与 shapes.build() 同接口。
+
+        结果按 q 缓存：界面 60 ms 一次的 tick 和滑块回调都会调用它，
+        姿态没变时直接返回上次算好的顶点，否则几万面模型每帧全量重算会卡死。
+        """
+        key = (tuple(round(float(v), 6) for v in q), bool(warm))
+        if self._cache is not None and self._cache[0] == key:
+            return self._cache[1]
+
         cum = frames(q)
         pal = WARM if warm else COOL
         polys, colors = [], []
@@ -108,6 +130,7 @@ class Model:
             moved = np.einsum('ij,nkj->nki', R, tris) + t
             polys.extend(moved)
             colors.extend([pal[k]] * len(tris))
+        self._cache = (key, (polys, colors))
         return polys, colors
 
 

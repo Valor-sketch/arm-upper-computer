@@ -24,7 +24,7 @@ import state_machine as sm
 from config import DEG, Q_LIMIT
 from ik import ik_solve, pick_nearest, pose_error
 from kinematics import fkine, joint_points
-from safety import Guard
+from safety import Guard, clamp_limit
 from session import Session
 from state_machine import Monitor
 
@@ -384,10 +384,16 @@ def toggle_conn(_=None):
         return
 
     port = PORTS[_state['port_idx']]
+    # 起始目标是超限的话，限位闸会拒掉每一帧，而这时"上一帧"还不存在 →
+    # 一帧都发不出去，界面永远停在"等主站第一帧"。所以先夹进软限位。
+    q0, clipped = clamp_limit(_state['q'])
+    if clipped:
+        _state['q'] = q0
+    guard.reset(q0)                       # 基准先设好，再起线程
     try:
         # 关键是 start(q)：目标必须在发送线程起来之前就设好，
         # 否则头几帧发的是"全零关节角"，真机会朝零位冲过去
-        sess = Session(port, filter_fn=guard.filter).start(_state['q'])
+        sess = Session(port, filter_fn=guard.filter).start(q0)
     except Exception as e:
         note.set_text(f'连不上：{e}')
         note.set_color('#c53030')
@@ -396,12 +402,15 @@ def toggle_conn(_=None):
 
     _state['sess'] = sess
     btn_conn.label.set_text('断 开')
-    guard.reset(_state['q'])              # 首帧基准 = 当前姿态，不算跳变
     mon.reset()
     _state['hold'] = ''
     _state['paused'] = False
     btn_pause.label.set_text('暂停下发')
     update()
+    if clipped:
+        note.set_text('起始姿态超出软限位，已夹到最接近的合法姿态')
+        note.set_color('#b7791f')
+        _state['warn'] = True
     fig.canvas.draw_idle()
 
 
@@ -447,6 +456,12 @@ def on_tick(_evt=None):
     _state['notice'] = s.get('notice', '')
     h = mon.feed(s, holding=bool(hold), hold_reason=hold)
     _state['health'] = h
+
+    # 一旦判到故障，就把目标钉在当前下发位置上：
+    # 否则发送线程还会朝"用户最后设的目标"继续走，出事之后机械臂还在动。
+    # 注意仍然继续发帧（心跳），这样主站不会跟着触发它自己的看门狗。
+    if h.is_fault:
+        sess.freeze_target()
     port = PORTS[_state['port_idx']]
     label = h.state
     if _state['limited'] and h.state in (sm.READY, sm.MOVING):

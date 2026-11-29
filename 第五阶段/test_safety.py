@@ -129,6 +129,45 @@ h = m.feed({'alive': False, 'state': None, 'seq_echo': None, 'error': None}, now
 chk('连着但还没收到帧 -> LINK_UP', h.state == LINK_UP, h.state)
 chk('LINK_UP 允许发（主站要靠 CMD 才能动）', h.ok_to_send)
 
+# ---------------- 回归：三个真跑才发现的坑 ----------------
+print()
+print('--- 回归：连接时的死锁 / NaN 基准 / 闸抛异常 ---')
+
+from safety import clamp_limit          # noqa: E402
+
+q_in, ch = clamp_limit(rad(0, -179.6, 0, 0, 0, 0))
+chk('超限姿态会被夹进软限位', ch and q_in[1] / DEG == Q_LIMIT[1][0], f'{q_in[1] / DEG:.1f}')
+q_in2, ch2 = clamp_limit(rad(0, 30, 0, 0, 0, 0))
+chk('合法姿态原样返回', (not ch2) and q_in2[1] == 30 * DEG)
+
+g4 = Guard()
+g4.reset([float('nan')] * 6)            # 基准被污染
+v4 = g4.filter(rad(0, 0, 0, 0, 0, 0))
+chk('NaN 基准不会把 NaN 漏出去', v4.ok and all(abs(x) < 1e-9 for x in v4.q))
+
+import time                             # noqa: E402
+
+from session import Session             # noqa: E402
+
+
+def _boom(q):
+    raise RuntimeError('闸炸了')
+
+
+s4 = Session(None, filter_fn=_boom).start(rad(0, 0, 0, 0, 0, 0))
+time.sleep(0.25)
+sn4 = s4.snapshot()
+s4.close()
+chk('闸抛异常时发送线程不是静默死', '闸炸了' in (sn4['error'] or ''), sn4['error'])
+
+g5 = Guard()
+g5.reset(q_in)
+s5 = Session(None, filter_fn=g5.filter).start(q_in)   # 从超限姿态连接
+time.sleep(0.3)
+sn5 = s5.snapshot()
+s5.close()
+chk('从超限姿态连接也能建链（不再一帧都发不出）', sn5['sent'] > 10, f"sent={sn5['sent']}")
+
 print()
 print('=' * 46)
 if n_bad == 0:

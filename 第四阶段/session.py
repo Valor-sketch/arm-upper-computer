@@ -62,6 +62,17 @@ class Session:
         with self._lock:
             self._target = q
 
+    def freeze_target(self):
+        """把目标钉在当前已下发的位置上（故障时用）。
+
+        没有这一步的话，看门狗判了 FAULT，发送线程还在朝"用户最后设的那个目标"
+        一步步走过去——机械臂会在出事之后继续动。这里让目标就地停住，
+        但**继续发帧**，这样主站不会因为收不到 CMD 而再触发它自己的看门狗。
+        """
+        with self._lock:
+            if self._sent is not None:
+                self._target = list(self._sent)
+
     def _loop(self):
         period = 1.0 / SEND_HZ
         nxt = time.monotonic()
@@ -74,23 +85,25 @@ class Session:
 
             # 闸必须在这里、按发送节拍跑。放在界面的滑块回调里是错的：
             # 用户不动滑块就不回调，"削一步"只会发生一次，机械臂走到 0.45° 就停住。
-            if self._filter is not None:
-                v = self._filter(q)
-                self.last_verdict = v
-                if v.ok:
-                    q = v.q
-                else:                          # 不发新目标，但继续发上一帧（保持心跳）
-                    q = self._sent
-                    if q is None:
-                        time.sleep(period)
-                        continue
-
             try:
-                self.tp.send_cmd(q)
+                q_send = q
+                if self._filter is not None:
+                    v = self._filter(q)
+                    self.last_verdict = v
+                    if v.ok:
+                        q_send = v.q
+                    else:                          # 不发新目标，但继续发上一帧（保持心跳）
+                        q_send = self._sent
+                        if q_send is None:
+                            time.sleep(period)
+                            continue
+                self.tp.send_cmd(q_send)
             except Exception as e:
+                # 闸自己抛异常也要算"发送线程死了"，不能静默退出——
+                # 否则界面只会看到一个莫名其妙的看门狗超时。
                 self.tx_error = f'发送线程停止：{e}'
                 break
-            self._sent = q
+            self._sent = q_send
             self.n_sent += 1
             nxt += period
             gap = nxt - time.monotonic()
