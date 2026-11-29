@@ -13,9 +13,11 @@ from matplotlib.widgets import Button, Slider
 import _paths  # noqa: F401  把第二、第三阶段加进路径
 
 import link as L
+import shapes
 from config import DEG, Q_LIMIT
 from ik import ik_solve, pick_nearest, pose_error
 from kinematics import fkine, joint_points
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from session import Session
 
 plt.rcParams['font.sans-serif'] = ['Microsoft YaHei']
@@ -25,7 +27,7 @@ plt.rcParams['axes.unicode_minus'] = False
 for _k in [k for k in plt.rcParams if k.startswith('keymap.')]:
     plt.rcParams[_k] = []
 
-REACH = 620.0
+REACH = 560.0
 
 fig = plt.figure(figsize=(13.6, 7.4))
 fig.canvas.manager.set_window_title('机械臂上位机 V0.4')
@@ -37,7 +39,7 @@ ax.plot([0, 0], [0, 0], [0, REACH], ':', color='gray', lw=1)
 ax.set_xlim(-REACH, REACH)
 ax.set_ylim(-REACH, REACH)
 ax.set_zlim(0, REACH)
-ax.set_box_aspect((2, 2, 1))
+ax.set_box_aspect((2, 2, 1), zoom=1.10)
 ax.set_xlabel('X 轴 (mm)')
 ax.set_ylabel('Y 轴 (mm)')
 ax.set_zlabel('Z 轴 (mm)')
@@ -48,6 +50,22 @@ tip_t, = ax.plot([], [], [], 'o', ms=9, color='#e53e3e')
 arm_a, = ax.plot([], [], [], 'o-', lw=3, ms=4, color='#dd6b20')   # 实际
 tip_a, = ax.plot([], [], [], 'o', ms=9, color='#dd6b20')
 tgt, = ax.plot([], [], [], 'X', ms=13, mew=2.2, color='#e6a817')
+
+# 积木版实体零件（蓝=目标 / 橙=实际）
+_p0 = shapes.build(np.zeros(6))
+blocks_t = Poly3DCollection(_p0, facecolors=shapes.shaded(shapes.COOL, _p0),
+                            edgecolors='#f7fafc', linewidths=0.3)
+ax.add_collection3d(blocks_t)
+blocks_a = Poly3DCollection(_p0, facecolors=shapes.shaded(shapes.WARM, _p0),
+                            edgecolors='#fffaf0', linewidths=0.3)
+blocks_a.set_visible(False)
+ax.add_collection3d(blocks_a)
+
+
+def set_blocks(coll, q, palette):
+    polys = shapes.build(q)
+    coll.set_verts(polys)
+    coll.set_facecolors(shapes.shaded(palette, polys))
 
 SPEC = [
     ('目标 X (mm)', -560, 560, 350, '%.0f'),
@@ -60,33 +78,34 @@ SPEC = [
 
 sliders = []
 for i, (name, lo, hi, v0, fmt) in enumerate(SPEC):
-    axs = fig.add_axes([0.100, 0.870 - i * 0.052, 0.220, 0.024])
+    axs = fig.add_axes([0.100, 0.870 - i * 0.048, 0.220, 0.022])
     s = Slider(axs, name, lo, hi, valinit=v0, valfmt=fmt, valstep=1.0)
     s.label.set_fontsize(9)
     s.on_changed(lambda _v: recompute())
     sliders.append(s)
 
-btn_next = Button(fig.add_axes([0.040, 0.545, 0.125, 0.038]), '换一组解')
-btn_home = Button(fig.add_axes([0.180, 0.545, 0.125, 0.038]), '回零位')
-btn_port = Button(fig.add_axes([0.040, 0.480, 0.190, 0.038]), '端口：假主站')
-btn_conn = Button(fig.add_axes([0.245, 0.480, 0.120, 0.038]), '连 接')
+btn_next = Button(fig.add_axes([0.040, 0.570, 0.125, 0.036]), '换一组解')
+btn_home = Button(fig.add_axes([0.180, 0.570, 0.125, 0.036]), '回默认位姿')
+btn_port = Button(fig.add_axes([0.040, 0.505, 0.190, 0.036]), '端口：假主站')
+btn_conn = Button(fig.add_axes([0.245, 0.505, 0.120, 0.036]), '连 接')
+btn_view = Button(fig.add_axes([0.040, 0.440, 0.190, 0.036]), '视图：积木')
 
 note = fig.text(0.36, 0.965, '', fontsize=11, color='#c53030', va='center')
 
-lbl2 = fig.text(0.030, 0.120, '链路\n发送/接收\nCRC/垃圾\n回带seq/主站\n关节最大差',
+lbl2 = fig.text(0.030, 0.105, '链路\n发送/接收\nCRC/垃圾\n回带seq/主站\n关节最大差',
                 fontsize=8.5, va='bottom', linespacing=1.7)
-info2 = fig.text(0.098, 0.120, 'OFFLINE\n0 / 0\n0 / 0\n-- / --\n--',
+info2 = fig.text(0.098, 0.105, 'OFFLINE\n0 / 0\n0 / 0\n-- / --\n--',
                  fontsize=8.5, family='DejaVu Sans Mono',
                  va='bottom', linespacing=1.7)
 
-lbl = fig.text(0.030, 0.330, '可达解/组数\n位置误差\n姿态误差\n关节角(度)',
+lbl = fig.text(0.030, 0.310, '可达解/组数\n位置误差\n姿态误差\n关节角(度)',
                fontsize=8.5, va='bottom', linespacing=1.7)
-info = fig.text(0.098, 0.330, '', fontsize=8.5, family='DejaVu Sans Mono',
+info = fig.text(0.098, 0.310, '', fontsize=8.5, family='DejaVu Sans Mono',
                 va='bottom', linespacing=1.7)
 
 PORTS = [None] + [d for d, _ in L.list_ports()]
 state = {'sols': [], 'idx': 0, 'q': np.zeros(6),
-         'sess': None, 'port_idx': 0}
+         'sess': None, 'port_idx': 0, 'blocks': True}
 
 
 # ---------- 目标姿态 ----------
@@ -109,6 +128,14 @@ def in_limit(q):
     return all(Q_LIMIT[i][0] <= math.degrees(q[i]) <= Q_LIMIT[i][1] for i in range(6))
 
 
+def show_actual(on):
+    """实际臂（橙）只在连着的时候画，而且跟着视图开关走"""
+    b = state['blocks']
+    arm_a.set_visible(on and not b)
+    tip_a.set_visible(on and not b)
+    blocks_a.set_visible(on and b)
+
+
 def draw(T):
     sols = state['sols']
     tgt.set_data_3d([T[0, 3]], [T[1, 3]], [T[2, 3]])
@@ -116,6 +143,7 @@ def draw(T):
     if not sols:
         arm_t.set_data_3d([], [], [])
         tip_t.set_data_3d([], [], [])
+        blocks_t.set_visible(False)
         info.set_text('0 / --\n--\n--\n--')
         note.set_text('这组位姿不可达：超出工作空间，或逆解超了关节限位')
         note.set_color('#c53030')
@@ -129,6 +157,10 @@ def draw(T):
     pts = joint_points(q)
     arm_t.set_data_3d(pts[:, 0], pts[:, 1], pts[:, 2])
     tip_t.set_data_3d(pts[-1:, 0], pts[-1:, 1], pts[-1:, 2])
+    set_blocks(blocks_t, q, shapes.COOL)
+    blocks_t.set_visible(state['blocks'])
+    arm_t.set_visible(not state['blocks'])
+    tip_t.set_visible(not state['blocks'])
 
     dp, da = pose_error(fkine(q), T)
     n_ok = sum(1 for s in sols if in_limit(s))
@@ -145,6 +177,13 @@ def draw(T):
     if state['sess']:
         state['sess'].set_target(q)
     fig.canvas.draw_idle()
+
+
+def toggle_view(_=None):
+    state['blocks'] = not state['blocks']
+    btn_view.label.set_text('视图：积木' if state['blocks'] else '视图：线段')
+    show_actual(state['sess'] is not None and state['sess'].tp.latest is not None)
+    recompute()
 
 
 def recompute():
@@ -176,6 +215,7 @@ def toggle_conn(_=None):
         btn_conn.label.set_text('连 接')
         arm_a.set_data_3d([], [], [])
         tip_a.set_data_3d([], [], [])
+        show_actual(False)
         info2.set_text('OFFLINE\n0 / 0\n0 / 0\n-- / --\n--')
         note.set_text('已断开')
         note.set_color('#718096')
@@ -210,8 +250,12 @@ def on_tick(_evt=None):
         pts = joint_points(qa)
         arm_a.set_data_3d(pts[:, 0], pts[:, 1], pts[:, 2])
         tip_a.set_data_3d(pts[-1:, 0], pts[-1:, 1], pts[-1:, 2])
+        if state['blocks']:
+            set_blocks(blocks_a, qa, shapes.WARM)
+        show_actual(True)
         dmax = max(abs(a - b) for a, b in zip(qa, state['q'])) / DEG
     else:
+        show_actual(False)
         dmax = None
 
     alive = 'ONLINE' if s['alive'] else 'OFFLINE'
@@ -237,6 +281,7 @@ btn_next.on_clicked(next_sol)
 btn_home.on_clicked(reset)
 btn_port.on_clicked(cycle_port)
 btn_conn.on_clicked(toggle_conn)
+btn_view.on_clicked(toggle_view)
 
 # ---------- 键盘微调 ----------
 KEYS = {
