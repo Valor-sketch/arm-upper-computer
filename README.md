@@ -12,7 +12,7 @@
 |---|---|---|
 | 第一阶段 V0.1 | 6 个滑块拖动 · 3D 骨架跟着动（全假数据） | ✅ 已完成 |
 | **第二阶段 V0.2** | **逆解（位姿→6 角，8 组解）· 梯形速度 · 直线插补** | ✅ 已完成 |
-| 第三阶段 V0.3 | 通信层：协议打包/解包 · CRC16 · 串口回环 · 假主站 | ⬜ 待做 |
+| **第三阶段 V0.3** | **通信层：协议打包/解包 · CRC-16/CCITT-FALSE · 拆包状态机 · 假主站 · 1000 帧回环** | ✅ 已完成（真串口待硬件） |
 | 第四阶段 V0.4 | 真机联调 | ⬜ 待做 |
 | 第五阶段 V0.5 | 状态机 · 软限位 · 心跳 · 看门狗 | ⬜ 待做 |
 | 第六阶段 V1.0 | 界面 · PyInstaller 打包 · Inno Setup | ⬜ 待做 |
@@ -37,16 +37,27 @@
     ├── selftest.py                 # 闭环自检（四项）
     ├── app.py                      # 界面：给位姿，自动解算
     └── README.md
+
+└── 第三阶段/                       # V0.3 通信层
+    ├── protocol.py                 # 帧结构 + CRC + 打包/解包（含完整协议表）
+    ├── test_protocol.py            # 40 项协议自检
+    ├── link.py                     # 串口 / 内存管道
+    ├── fake_master.py              # 假主站（可注入故障）
+    ├── transport.py                # 收帧线程 + 掉线判定
+    ├── test_link.py                # 22 项端到端自检
+    ├── demo_loopback.py            # 看得见的 200 Hz 回环
+    └── README.md
 ```
 
 ---
 
 ## 怎么跑
 
-依赖：Python 3.9+、`numpy`、`matplotlib`
+依赖：Python 3.9+、`numpy`、`matplotlib`；接真串口时才需要 `pyserial`
 
 ```bash
 pip install numpy matplotlib
+pip install pyserial      # 只有接真串口才要
 ```
 
 **第一阶段**（看正解：给角度，看机械臂去哪）
@@ -64,6 +75,16 @@ cd 第二阶段
 python selftest.py      # 自检：四项全过才算数
 python traj.py          # 看轨迹规划输出
 python app.py           # 打开界面
+```
+
+**第三阶段**（看通信：不需要硬件，用假主站顶着）
+
+```bash
+cd 第三阶段
+python test_protocol.py                    # 40 项协议自检
+python test_link.py                        # 22 项端到端自检
+python demo_loopback.py --seconds 5        # 200 Hz 回环，实时统计
+python demo_loopback.py --seconds 5 --corrupt 50 --garbage 30 --drop 20   # 带故障注入
 ```
 
 ---
