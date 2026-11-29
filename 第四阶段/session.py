@@ -19,7 +19,7 @@ ALIVE_MS = 100          # 和主站看门狗一致：100 ms 没有 STATE 就算�
 
 
 class Session:
-    def __init__(self, port=None, baud=921600):
+    def __init__(self, port=None, baud=921600, filter_fn=None):
         self.port = port
         self.baud = baud
         if port is None:                       # 假主站
@@ -33,6 +33,9 @@ class Session:
 
         self.n_sent = 0
         self._target = None                    # 未设置前一帧都不发
+        self._sent = None                      # 上一次真正发出去的值
+        self._filter = filter_fn               # 每帧都要过的闸（安全层）
+        self.last_verdict = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.tx_error = None
@@ -68,11 +71,26 @@ class Session:
             if q is None:
                 time.sleep(period)
                 continue
+
+            # 闸必须在这里、按发送节拍跑。放在界面的滑块回调里是错的：
+            # 用户不动滑块就不回调，"削一步"只会发生一次，机械臂走到 0.45° 就停住。
+            if self._filter is not None:
+                v = self._filter(q)
+                self.last_verdict = v
+                if v.ok:
+                    q = v.q
+                else:                          # 不发新目标，但继续发上一帧（保持心跳）
+                    q = self._sent
+                    if q is None:
+                        time.sleep(period)
+                        continue
+
             try:
                 self.tp.send_cmd(q)
             except Exception as e:
                 self.tx_error = f'发送线程停止：{e}'
                 break
+            self._sent = q
             self.n_sent += 1
             nxt += period
             gap = nxt - time.monotonic()
@@ -83,6 +101,7 @@ class Session:
 
     def snapshot(self):
         st = self.tp.latest
+        v = self.last_verdict
         return {
             'alive': self.tp.is_alive(ALIVE_MS),
             'age_ms': self.tp.rx_age_ms(),          # 唯一真相：距上一帧 STATE 多久
@@ -95,6 +114,9 @@ class Session:
             'err': st['err'] if st else None,
             'q_actual_rad': st['q_rad'] if st else None,
             'error': self.tx_error or self.tp.rx_error,
+            'limited': bool(v.limited) if v else False,
+            'hold': '' if (v is None or v.ok) else v.reason,
+            'notice': v.reason if (v is not None and v.ok) else '',
         }
 
     def close(self):

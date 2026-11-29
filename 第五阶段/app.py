@@ -94,7 +94,7 @@ SPEC_JOINT = [(f'关节{i + 1} (°)', Q_LIMIT[i][0], Q_LIMIT[i][1]) for i in ran
 VALS = {'pose': list(POSE0), 'joint': [0.0] * 6}
 _state = {'mode': 'pose', 'sols': [], 'idx': 0, 'q': np.zeros(6),
           'sess': None, 'port_idx': 0, 'blocks': True, 'busy': False,
-          'hold': '', 'notice': '', 'paused': False, 'limited': False, 'health': None}
+          'hold': '', 'notice': '', 'warn': False, 'paused': False, 'limited': False, 'health': None}
 
 guard = Guard()                     # 每一条下发前都过它
 mon = Monitor(timeout_ms=100)       # 看门狗：100 ms 没 STATE 就判掉线
@@ -174,11 +174,11 @@ def show_actual(on):
 
 
 def send(q, allow=True):
-    """真正下发的唯一出口。返回 True 表示这一帧确实发出去了。
+    """设置"想去哪"。返回 True 表示这个目标已经被接受。
 
-    顺序：连接健康 -> 手动暂停 -> Guard 四道闸 -> 发。
-    任何一步不过，都记下原因（界面用红字显示），并且**不发**，
-    主站继续保持上一目标（STREAM 语义）。
+    注意：**安全闸不在这里跑**。这里只在滑块变动时被调用一次，
+    如果在这里削步长，用户一松手就不再有人调用，机械臂走到 0.45° 就停住。
+    真正的 Guard 挂在 Session 的发送线程里，按 200 Hz 每帧削一次。
     """
     if _state['sess'] is None:
         _state['hold'] = ''
@@ -197,16 +197,8 @@ def send(q, allow=True):
         _state['hold'] = '当前这组解超出软限位'
         return False
 
-    v = guard.filter(q)
-    _state['limited'] = v.limited
-    if not v.ok:
-        _state['hold'] = v.reason
-        _state['notice'] = ''
-        return False
-
     _state['hold'] = ''
-    _state['notice'] = v.reason          # 不拦，但要让人知道"要走几秒"
-    _state['sess'].set_target(v.q)
+    _state['sess'].set_target(q)
     return True
 
 
@@ -221,6 +213,7 @@ def draw_pose(T):
         info.set_text('0 / --\n--\n--\n--')
         note.set_text('这组位姿不可达：超出工作空间，或逆解超了关节限位')
         note.set_color('#c53030')
+        _state['hold'] = '位姿不可达，保持上一目标不动'   # 让状态机诚实地显示 HOLDING
         fig.canvas.draw_idle()
         return
 
@@ -394,7 +387,7 @@ def toggle_conn(_=None):
     try:
         # 关键是 start(q)：目标必须在发送线程起来之前就设好，
         # 否则头几帧发的是"全零关节角"，真机会朝零位冲过去
-        sess = Session(port).start(_state['q'])
+        sess = Session(port, filter_fn=guard.filter).start(_state['q'])
     except Exception as e:
         note.set_text(f'连不上：{e}')
         note.set_color('#c53030')
@@ -449,7 +442,10 @@ def on_tick(_evt=None):
                    f'{s["crc"]} / {s["garbage"]}\n{seq} / {s["state"]}\n{dm}')
 
     # ---- 状态机：左上角那行字就是它 ----
-    h = mon.feed(s, holding=bool(_state['hold']), hold_reason=_state['hold'])
+    hold = _state['hold'] or s.get('hold', '')
+    _state['limited'] = s.get('limited', False)
+    _state['notice'] = s.get('notice', '')
+    h = mon.feed(s, holding=bool(hold), hold_reason=hold)
     _state['health'] = h
     port = PORTS[_state['port_idx']]
     label = h.state
@@ -466,12 +462,18 @@ def on_tick(_evt=None):
     if h.is_fault:
         note.set_text(h.reason)
         note.set_color('#c53030')
-    elif _state['hold']:
-        note.set_text(_state['hold'])
+        _state['warn'] = True
+    elif hold:
+        note.set_text(hold)
         note.set_color('#b7791f')
+        _state['warn'] = True
     elif _state.get('notice'):
         note.set_text(_state['notice'])
         note.set_color('#b7791f')
+        _state['warn'] = True
+    elif _state.get('warn'):        # 警告消失后要擦掉，否则会一直挂在那儿
+        note.set_text('')
+        _state['warn'] = False
 
     fig.canvas.draw_idle()
 

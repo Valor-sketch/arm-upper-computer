@@ -125,7 +125,7 @@ class Guard:
 
         if jump > self.hard:
             secs = jump / (self.step_limit * SEND_HZ)
-            self.hold_reason = f'目标突变 {jump:.0f}°，正在以最大速度前往（约 {secs:.1f} 秒）'
+            self.hold_reason = f'目标还差 {jump:.0f}°，以最大速度前往（约 {secs:.1f} 秒）'
         else:
             self.hold_reason = ''
         return Verdict(True, self.hold_reason, q, limited=True)
