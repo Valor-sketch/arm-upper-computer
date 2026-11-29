@@ -1,14 +1,17 @@
-"""第四阶段 V0.4：界面 + 通信接起来。
+"""第四阶段 V0.5：界面 + 通信 + 两种控制模式。
 
-蓝线 = 目标（逆解算出来的要去的姿态）
-橙线 = 实际（主站回传的真实姿态）
-没连接的时候只有蓝线；连上以后橙线会"追"蓝线——那就是真机上的跟随延迟。
+两个模式（左上角 `模式` 按钮切换）：
+    姿态模式 —— 给末端"去哪、朝哪、怎么转"，逆解算出 6 个关节角
+    关节模式 —— 六个滑块直接给关节角，不做逆解（就是第一阶段那一页）
+
+蓝 = 目标 / 橙 = 实际（主站回传）。没连接时只有蓝。
 """
 import math
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.widgets import Button, Slider
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 import _paths  # noqa: F401  把第二、第三阶段加进路径
 
@@ -17,7 +20,6 @@ import shapes
 from config import DEG, Q_LIMIT
 from ik import ik_solve, pick_nearest, pose_error
 from kinematics import fkine, joint_points
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from session import Session
 
 plt.rcParams['font.sans-serif'] = ['Microsoft YaHei']
@@ -30,7 +32,7 @@ for _k in [k for k in plt.rcParams if k.startswith('keymap.')]:
 REACH = 560.0
 
 fig = plt.figure(figsize=(13.6, 7.4))
-fig.canvas.manager.set_window_title('机械臂上位机 V0.4')
+fig.canvas.manager.set_window_title('机械臂上位机 V0.5')
 ax = fig.add_axes([0.36, 0.05, 0.62, 0.92], projection='3d')
 
 gx, gy = np.meshgrid([-REACH, REACH], [-REACH, REACH])
@@ -51,7 +53,6 @@ arm_a, = ax.plot([], [], [], 'o-', lw=3, ms=4, color='#dd6b20')   # 实际
 tip_a, = ax.plot([], [], [], 'o', ms=9, color='#dd6b20')
 tgt, = ax.plot([], [], [], 'X', ms=13, mew=2.2, color='#e6a817')
 
-# 积木版实体零件（蓝=目标 / 橙=实际）
 _p0 = shapes.build(np.zeros(6))
 blocks_t = Poly3DCollection(_p0, facecolors=shapes.shaded(shapes.COOL, _p0),
                             edgecolors='#f7fafc', linewidths=0.3)
@@ -67,30 +68,44 @@ def set_blocks(coll, q, palette):
     coll.set_verts(polys)
     coll.set_facecolors(shapes.shaded(palette, polys))
 
-SPEC = [
-    ('目标 X (mm)', -560, 560, 350, '%.0f'),
-    ('目标 Y (mm)', -560, 560, 0, '%.0f'),
-    ('目标 Z (mm)', -100, 680, 200, '%.0f'),
-    ('偏航 (°)', -180, 180, 0, '%.0f'),
-    ('俯仰 (°)', -180, 180, 90, '%.0f'),
-    ('横滚 (°)', -180, 180, 0, '%.0f'),
+
+# ---------- 两种模式的滑块规格 ----------
+# 姿态模式：位置 + 工具指向（方位角/仰角）+ 绕工具轴自转
+#   工具轴 = (cos仰角·cos方位角, cos仰角·sin方位角, sin仰角)
+#   仰角 0 = 水平朝前，+90 = 朝天，-90 = 朝地
+#   这个写法永远不会出现"两个旋钮干一件事"（除非仰角顶到 ±90°）
+POSE0 = [350.0, 0.0, 200.0, 0.0, 0.0, 0.0]
+SPEC_POSE = [
+    ('目标 X (mm)', -560.0, 560.0),
+    ('目标 Y (mm)', -560.0, 560.0),
+    ('目标 Z (mm)', -100.0, 680.0),
+    ('方位角 (°)', -180.0, 180.0),
+    ('仰角 (°)', -90.0, 90.0),
+    ('自转 (°)', -180.0, 180.0),
 ]
+SPEC_JOINT = [(f'关节{i + 1} (°)', Q_LIMIT[i][0], Q_LIMIT[i][1]) for i in range(6)]
+
+VALS = {'pose': list(POSE0), 'joint': [0.0] * 6}
+_state = {'mode': 'pose', 'sols': [], 'idx': 0, 'q': np.zeros(6),
+          'sess': None, 'port_idx': 0, 'blocks': True, 'busy': False}
 
 sliders = []
-for i, (name, lo, hi, v0, fmt) in enumerate(SPEC):
+for i in range(6):
     axs = fig.add_axes([0.100, 0.870 - i * 0.048, 0.220, 0.022])
-    s = Slider(axs, name, lo, hi, valinit=v0, valfmt=fmt, valstep=1.0)
+    s = Slider(axs, '', 0.0, 1.0, valinit=0.0, valfmt='%.1f')
     s.label.set_fontsize(9)
-    s.on_changed(lambda _v: recompute())
+    s.on_changed(lambda _v: on_slider())
     sliders.append(s)
 
 btn_next = Button(fig.add_axes([0.040, 0.570, 0.125, 0.036]), '换一组解')
 btn_home = Button(fig.add_axes([0.180, 0.570, 0.125, 0.036]), '回默认位姿')
-btn_port = Button(fig.add_axes([0.040, 0.505, 0.190, 0.036]), '端口：假主站')
-btn_conn = Button(fig.add_axes([0.245, 0.505, 0.120, 0.036]), '连 接')
-btn_view = Button(fig.add_axes([0.040, 0.440, 0.190, 0.036]), '视图：积木')
+btn_mode = Button(fig.add_axes([0.040, 0.510, 0.125, 0.036]), '模式：姿态')
+btn_view = Button(fig.add_axes([0.180, 0.510, 0.125, 0.036]), '视图：积木')
+btn_port = Button(fig.add_axes([0.040, 0.450, 0.190, 0.036]), '端口：假主站')
+btn_conn = Button(fig.add_axes([0.245, 0.450, 0.120, 0.036]), '连 接')
 
 note = fig.text(0.36, 0.965, '', fontsize=11, color='#c53030', va='center')
+hint = fig.text(0.36, 0.012, '', fontsize=8, color='#718096', va='bottom')
 
 lbl2 = fig.text(0.030, 0.105, '链路\n发送/接收\nCRC/垃圾\n回带seq/主站\n关节最大差',
                 fontsize=8.5, va='bottom', linespacing=1.7)
@@ -104,40 +119,50 @@ info = fig.text(0.098, 0.310, '', fontsize=8.5, family='DejaVu Sans Mono',
                 va='bottom', linespacing=1.7)
 
 PORTS = [None] + [d for d, _ in L.list_ports()]
-state = {'sols': [], 'idx': 0, 'q': np.zeros(6),
-         'sess': None, 'port_idx': 0, 'blocks': True}
 
 
-# ---------- 目标姿态 ----------
-def build_T():
-    x, y, z = [s.val for s in sliders[:3]]
-    yaw, pitch, roll = [s.val * DEG for s in sliders[3:]]
-    cz, sz = math.cos(yaw), math.sin(yaw)
-    cy, sy = math.cos(pitch), math.sin(pitch)
-    cx, sx = math.cos(roll), math.sin(roll)
-    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
-    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
-    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
-    T = np.eye(4)
-    T[:3, :3] = Rz @ Ry @ Rx
-    T[:3, 3] = (x, y, z)
-    return T
+# ---------- 小工具 ----------
+def rot_z(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def rot_y(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
 
 
 def in_limit(q):
     return all(Q_LIMIT[i][0] <= math.degrees(q[i]) <= Q_LIMIT[i][1] for i in range(6))
 
 
+def dir_to_azel(d):
+    """单位向量 -> (方位角, 仰角) 度"""
+    az = math.degrees(math.atan2(d[1], d[0]))
+    el = math.degrees(math.asin(max(-1.0, min(1.0, float(d[2])))))
+    return az, el
+
+
+# ---------- 姿态模式 ----------
+def build_T():
+    """R = Rz(方位角) · Ry(90° − 仰角) · Rz(自转)"""
+    x, y, z, az, el, spin = VALS['pose']
+    R = rot_z(az * DEG) @ rot_y((90.0 - el) * DEG) @ rot_z(spin * DEG)
+    T = np.eye(4)
+    T[:3, :3] = R
+    T[:3, 3] = (x, y, z)
+    return T
+
+
 def show_actual(on):
-    """实际臂（橙）只在连着的时候画，而且跟着视图开关走"""
-    b = state['blocks']
+    b = _state['blocks']
     arm_a.set_visible(on and not b)
     tip_a.set_visible(on and not b)
     blocks_a.set_visible(on and b)
 
 
-def draw(T):
-    sols = state['sols']
+def draw_pose(T):
+    sols = _state['sols']
     tgt.set_data_3d([T[0, 3]], [T[1, 3]], [T[2, 3]])
 
     if not sols:
@@ -150,68 +175,152 @@ def draw(T):
         fig.canvas.draw_idle()
         return
 
-    if state['idx'] >= len(sols):
-        state['idx'] = 0
-    q = sols[state['idx']]
-    state['q'] = q
+    if _state['idx'] >= len(sols):
+        _state['idx'] = 0
+    q = sols[_state['idx']]
+    _state['q'] = q
     pts = joint_points(q)
     arm_t.set_data_3d(pts[:, 0], pts[:, 1], pts[:, 2])
     tip_t.set_data_3d(pts[-1:, 0], pts[-1:, 1], pts[-1:, 2])
     set_blocks(blocks_t, q, shapes.COOL)
-    blocks_t.set_visible(state['blocks'])
-    arm_t.set_visible(not state['blocks'])
-    tip_t.set_visible(not state['blocks'])
+    blocks_t.set_visible(_state['blocks'])
+    arm_t.set_visible(not _state['blocks'])
+    tip_t.set_visible(not _state['blocks'])
 
     dp, da = pose_error(fkine(q), T)
     n_ok = sum(1 for s in sols if in_limit(s))
     msg = f'{len(sols)} 组解，其中 {n_ok} 组在软限位内'
-    if not in_limit(q):
+    bad = not in_limit(q)
+    if bad:
         msg += '　·　当前这组超限，真机上不能用'
+    if abs(VALS['pose'][4]) > 88.0:
+        msg += '　·　仰角接近 ±90°：方位角与自转都变成绕竖直轴转'
+        bad = True
     note.set_text(msg)
-    note.set_color('#2f855a' if in_limit(q) else '#c53030')
+    note.set_color('#c53030' if bad else '#2f855a')
 
     ang = ' '.join(f'{v / DEG:6.1f}' for v in q)
-    info.set_text(f'{len(sols)} / {state["idx"] + 1}of{len(sols)}\n'
+    info.set_text(f'{len(sols)} / {_state["idx"] + 1}of{len(sols)}\n'
                   f'{dp:9.6f} mm\n{da / DEG:9.6f} °\n{ang}')
 
-    if state['sess']:
-        state['sess'].set_target(q)
+    if _state['sess']:
+        _state['sess'].set_target(q)
     fig.canvas.draw_idle()
 
 
-def toggle_view(_=None):
-    state['blocks'] = not state['blocks']
-    btn_view.label.set_text('视图：积木' if state['blocks'] else '视图：线段')
-    show_actual(state['sess'] is not None and state['sess'].tp.latest is not None)
-    recompute()
+# ---------- 关节模式 ----------
+def draw_joint(q):
+    q = np.asarray(q, dtype=float)
+    _state['q'] = q
+    T = fkine(q)
+    p, d = T[:3, 3], T[:3, 2]
+    pts = joint_points(q)
 
+    tgt.set_data_3d([p[0]], [p[1]], [p[2]])
+    arm_t.set_data_3d(pts[:, 0], pts[:, 1], pts[:, 2])
+    tip_t.set_data_3d(pts[-1:, 0], pts[-1:, 1], pts[-1:, 2])
+    set_blocks(blocks_t, q, shapes.COOL)
+    blocks_t.set_visible(_state['blocks'])
+    arm_t.set_visible(not _state['blocks'])
+    tip_t.set_visible(not _state['blocks'])
 
-def recompute():
-    T = build_T()
-    sols = ik_solve(T, state['q'])
-    state['sols'] = sols
-    if sols:
-        best = pick_nearest(sols, state['q'], Q_LIMIT)
-        state['idx'] = sols.index(best) if best in sols else 0
+    az, el = dir_to_azel(d)
+    ang = ' '.join(f'{v / DEG:6.1f}' for v in q)
+    info.set_text(f'JOINT\n{p[0]:7.1f} {p[1]:7.1f} {p[2]:7.1f}\n'
+                  f'{az:6.1f}    {el:6.1f}\n{ang}')
+    if abs(el) > 88.0:
+        note.set_text('工具几乎竖直：此时方位角没有意义，只剩自转和仰角在起作用')
+        note.set_color('#c53030')
     else:
-        state['idx'] = 0
-    draw(T)
+        note.set_text('关节模式：六个滑块直接给关节角，不做逆解')
+        note.set_color('#2b6cb0')
+
+    if _state['sess']:
+        _state['sess'].set_target(q)
+    fig.canvas.draw_idle()
+
+
+def update():
+    if _state['mode'] == 'pose':
+        T = build_T()
+        sols = ik_solve(T, _state['q'])
+        _state['sols'] = sols
+        if sols:
+            best = pick_nearest(sols, _state['q'], Q_LIMIT)
+            _state['idx'] = sols.index(best) if best in sols else 0
+        else:
+            _state['idx'] = 0
+        draw_pose(T)
+    else:
+        _state['sols'] = []
+        draw_joint(np.asarray(VALS['joint']) * DEG)
+
+
+def on_slider():
+    if _state['busy']:
+        return
+    VALS[_state['mode']] = [s.val for s in sliders]
+    update()
+
+
+# ---------- 模式切换 ----------
+def apply_mode(m):
+    _state['mode'] = m
+    spec = SPEC_POSE if m == 'pose' else SPEC_JOINT
+    _state['busy'] = True
+    for i, s in enumerate(sliders):
+        name, lo, hi = spec[i]
+        s.label.set_text(name)
+        s.valmin, s.valmax = lo, hi
+        s.ax.set_xlim(lo, hi)
+        s.set_val(VALS[m][i])
+    _state['busy'] = False
+
+    btn_mode.label.set_text('模式：姿态' if m == 'pose' else '模式：关节')
+    btn_home.label.set_text('回默认位姿' if m == 'pose' else '全部归零')
+    btn_next.ax.set_visible(m == 'pose')
+    if m == 'pose':
+        lbl.set_text('可达解/组数\n位置误差\n姿态误差\n关节角(度)')
+        hint.set_text('键盘：←→ X    ↑↓ Y    PgUp/PgDn Z    方位角 A/D    仰角 W/S    自转 Q/E'
+                      '      Home 回默认位姿    N 换一组解      （Shift ×10，Ctrl ×0.1）')
+    else:
+        lbl.set_text('模式\n末端位置(mm)\n工具指向(°)\n关节角(度)')
+        hint.set_text('键盘：←→ 关节1    ↑↓ 关节2    PgUp/PgDn 关节3    关节4 A/D    关节5 W/S'
+                      '    关节6 Q/E      Home 全部归零      （Shift ×10，Ctrl ×0.1）')
+    update()
+
+
+def toggle_mode(_=None):
+    """切换模式时把当前姿态带过去，避免机械臂"跳"一下"""
+    if _state['mode'] == 'pose':
+        VALS['joint'] = [v / DEG for v in _state['q']]
+        apply_mode('joint')
+    else:
+        T = fkine(np.asarray(VALS['joint']) * DEG)
+        p, d = T[:3, 3], T[:3, 2]
+        az, el = dir_to_azel(d)
+        # R = Rz(az)·Ry(90-el)·Rz(spin)  =>  Ry(90-el)ᵀ·Rz(az)ᵀ·R = Rz(spin)
+        # 而 Ry(θ)·Rz(s) 的第 2 行是 [sin s, cos s, 0]，所以 spin = atan2(第2行第1列, 第2行第2列)
+        R0 = rot_y(-(90.0 - el) * DEG) @ rot_z(-az * DEG) @ T[:3, :3]
+        spin = math.degrees(math.atan2(R0[1, 0], R0[1, 1]))
+        VALS['pose'] = [float(p[0]), float(p[1]), float(p[2]), az, el, spin]
+        apply_mode('pose')
 
 
 # ---------- 连接 ----------
 def cycle_port(_=None):
-    if state['sess']:
+    if _state['sess']:
         return
-    state['port_idx'] = (state['port_idx'] + 1) % len(PORTS)
-    p = PORTS[state['port_idx']]
+    _state['port_idx'] = (_state['port_idx'] + 1) % len(PORTS)
+    p = PORTS[_state['port_idx']]
     btn_port.label.set_text('端口：假主站' if p is None else f'端口：{p}')
     fig.canvas.draw_idle()
 
 
 def toggle_conn(_=None):
-    if state['sess']:
-        state['sess'].close()
-        state['sess'] = None
+    if _state['sess']:
+        _state['sess'].close()
+        _state['sess'] = None
         btn_conn.label.set_text('连 接')
         arm_a.set_data_3d([], [], [])
         tip_a.set_data_3d([], [], [])
@@ -222,7 +331,7 @@ def toggle_conn(_=None):
         fig.canvas.draw_idle()
         return
 
-    port = PORTS[state['port_idx']]
+    port = PORTS[_state['port_idx']]
     try:
         sess = Session(port).start()
     except Exception as e:
@@ -231,8 +340,8 @@ def toggle_conn(_=None):
         fig.canvas.draw_idle()
         return
 
-    state['sess'] = sess
-    sess.set_target(state['q'])
+    _state['sess'] = sess
+    sess.set_target(_state['q'])
     btn_conn.label.set_text('断 开')
     note.set_text('已连接' + ('（假主站）' if port is None else f'（{port}）'))
     note.set_color('#2f855a')
@@ -240,7 +349,7 @@ def toggle_conn(_=None):
 
 
 def on_tick(_evt=None):
-    sess = state['sess']
+    sess = _state['sess']
     if sess is None:
         return
     s = sess.snapshot()
@@ -250,10 +359,10 @@ def on_tick(_evt=None):
         pts = joint_points(qa)
         arm_a.set_data_3d(pts[:, 0], pts[:, 1], pts[:, 2])
         tip_a.set_data_3d(pts[-1:, 0], pts[-1:, 1], pts[-1:, 2])
-        if state['blocks']:
+        if _state['blocks']:
             set_blocks(blocks_a, qa, shapes.WARM)
         show_actual(True)
-        dmax = max(abs(a - b) for a, b in zip(qa, state['q'])) / DEG
+        dmax = max(abs(a - b) for a, b in zip(qa, _state['q'])) / DEG
     else:
         show_actual(False)
         dmax = None
@@ -266,31 +375,45 @@ def on_tick(_evt=None):
     fig.canvas.draw_idle()
 
 
+# ---------- 按钮 ----------
 def next_sol(_=None):
-    if state['sols']:
-        state['idx'] = (state['idx'] + 1) % len(state['sols'])
-        draw(build_T())
+    if _state['mode'] != 'pose' or not _state['sols']:
+        return
+    _state['idx'] = (_state['idx'] + 1) % len(_state['sols'])
+    draw_pose(build_T())
 
 
 def reset(_=None):
-    for s, spec in zip(sliders, SPEC):
-        s.set_val(spec[3])
+    VALS[_state['mode']] = list(POSE0) if _state['mode'] == 'pose' else [0.0] * 6
+    _state['busy'] = True
+    for i, s in enumerate(sliders):
+        s.set_val(VALS[_state['mode']][i])
+    _state['busy'] = False
+    update()
+
+
+def toggle_view(_=None):
+    _state['blocks'] = not _state['blocks']
+    btn_view.label.set_text('视图：积木' if _state['blocks'] else '视图：线段')
+    update()
 
 
 btn_next.on_clicked(next_sol)
 btn_home.on_clicked(reset)
+btn_mode.on_clicked(toggle_mode)
+btn_view.on_clicked(toggle_view)
 btn_port.on_clicked(cycle_port)
 btn_conn.on_clicked(toggle_conn)
-btn_view.on_clicked(toggle_view)
+
 
 # ---------- 键盘微调 ----------
 KEYS = {
-    'right': (0, +1), 'left': (0, -1),        # X
-    'up': (1, +1), 'down': (1, -1),           # Y
-    'pageup': (2, +1), 'pagedown': (2, -1),   # Z
-    'd': (3, +1), 'a': (3, -1),               # 偏航
-    'w': (4, +1), 's': (4, -1),               # 俯仰
-    'e': (5, +1), 'q': (5, -1),               # 横滚
+    'right': (0, +1), 'left': (0, -1),
+    'up': (1, +1), 'down': (1, -1),
+    'pageup': (2, +1), 'pagedown': (2, -1),
+    'd': (3, +1), 'a': (3, -1),
+    'w': (4, +1), 's': (4, -1),
+    'e': (5, +1), 'q': (5, -1),
 }
 
 
@@ -318,14 +441,9 @@ def on_key(ev):
 
 fig.canvas.mpl_connect('key_press_event', on_key)
 
-fig.text(0.36, 0.012,
-         '键盘：←→ X    ↑↓ Y    PgUp/PgDn Z    A/D 偏航    W/S 俯仰    Q/E 横滚'
-         '      Home 默认位姿    N 换解      （按住 Shift ×10，Ctrl ×0.1）',
-         fontsize=8, color='#718096', va='bottom')
-
 timer = fig.canvas.new_timer(interval=60)
 timer.add_callback(on_tick)
 timer.start()
 
-recompute()
+apply_mode('pose')
 plt.show()
