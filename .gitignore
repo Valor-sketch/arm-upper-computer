@@ -4,3 +4,7 @@ __pycache__/
 venv/
 .vscode/
 _check*.png
+_err.txt
+_out.txt
+_check*.png
+_preview*.png
