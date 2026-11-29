@@ -19,6 +19,7 @@ plt.rcParams['axes.unicode_minus'] = False
 REACH = 620.0
 
 fig = plt.figure(figsize=(13.6, 7.4))
+fig.canvas.manager.set_window_title('机械臂上位机 V0.2')
 ax = fig.add_axes([0.36, 0.05, 0.62, 0.92], projection='3d')
 
 gx, gy = np.meshgrid([-REACH, REACH], [-REACH, REACH])
@@ -38,11 +39,11 @@ tgt, = ax.plot([], [], [], 'X', ms=13, mew=2.2, color='#e6a817')
 
 # 名称, 最小, 最大, 初始, 格式
 SPEC = [
-    ('目标 X (mm)', -560, 560, 220, '%.0f'),
+    ('目标 X (mm)', -560, 560, 350, '%.0f'),
     ('目标 Y (mm)', -560, 560, 0, '%.0f'),
-    ('目标 Z (mm)', -100, 680, 300, '%.0f'),
+    ('目标 Z (mm)', -100, 680, 200, '%.0f'),
     ('偏航 (°)', -180, 180, 0, '%.0f'),
-    ('俯仰 (°)', -180, 180, 180, '%.0f'),
+    ('俯仰 (°)', -180, 180, 90, '%.0f'),
     ('横滚 (°)', -180, 180, 0, '%.0f'),
 ]
 
@@ -82,6 +83,10 @@ def build_T():
     return T
 
 
+def in_limit(q):
+    return all(Q_LIMIT[i][0] <= math.degrees(q[i]) <= Q_LIMIT[i][1] for i in range(6))
+
+
 def draw(T):
     sols = state['sols']
     tgt.set_data_3d([T[0, 3]], [T[1, 3]], [T[2, 3]])
@@ -91,6 +96,7 @@ def draw(T):
         tip.set_data_3d([], [], [])
         info.set_text('0\n--\n--\n--\n--')
         note.set_text('这组位姿不可达：超出工作空间，或逆解超了关节限位')
+        note.set_color('#c53030')
         fig.canvas.draw_idle()
         return
 
@@ -104,8 +110,12 @@ def draw(T):
     tip.set_data_3d(pts[-1:, 0], pts[-1:, 1], pts[-1:, 2])
 
     dp, da = pose_error(fkine(q), T)
-    if any(not (Q_LIMIT[i][0] <= math.degrees(q[i]) <= Q_LIMIT[i][1]) for i in range(6)):
-        note.set_text('注意：这组解有关节超出软限位，真机上不能用')
+    n_ok = sum(1 for s in sols if in_limit(s))
+    msg = f'{len(sols)} 组解，其中 {n_ok} 组在软限位内'
+    if not in_limit(q):
+        msg += '　·　当前这组超限，真机上不能用'
+    note.set_text(msg)
+    note.set_color('#2f855a' if in_limit(q) else '#c53030')
     ang = ' '.join(f'{v / DEG:6.1f}' for v in q)
     info.set_text(f'{len(sols)}\n{state["idx"] + 1} / {len(sols)}\n'
                   f'{dp:9.6f} mm\n{da / DEG:9.6f} °\n{ang}')
