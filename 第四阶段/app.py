@@ -21,6 +21,10 @@ from session import Session
 plt.rcParams['font.sans-serif'] = ['Microsoft YaHei']
 plt.rcParams['axes.unicode_minus'] = False
 
+# 关掉 matplotlib 自带的键盘快捷键，否则 s 存图、q 退出、a 缩放全都会跟我们的键打架
+for _k in [k for k in plt.rcParams if k.startswith('keymap.')]:
+    plt.rcParams[_k] = []
+
 REACH = 620.0
 
 fig = plt.figure(figsize=(13.6, 7.4))
@@ -233,6 +237,46 @@ btn_next.on_clicked(next_sol)
 btn_home.on_clicked(reset)
 btn_port.on_clicked(cycle_port)
 btn_conn.on_clicked(toggle_conn)
+
+# ---------- 键盘微调 ----------
+KEYS = {
+    'right': (0, +1), 'left': (0, -1),        # X
+    'up': (1, +1), 'down': (1, -1),           # Y
+    'pageup': (2, +1), 'pagedown': (2, -1),   # Z
+    'd': (3, +1), 'a': (3, -1),               # 偏航
+    'w': (4, +1), 's': (4, -1),               # 俯仰
+    'e': (5, +1), 'q': (5, -1),               # 横滚
+}
+
+
+def on_key(ev):
+    key = ev.key or ''
+    mods = []
+    while '+' in key:
+        m, key = key.split('+', 1)
+        mods.append(m)
+
+    if key == 'home':
+        reset()
+        return
+    if key == 'n':
+        next_sol()
+        return
+    if key not in KEYS:
+        return
+
+    i, sgn = KEYS[key]
+    mult = 10.0 if 'shift' in mods else (0.1 if 'ctrl' in mods else 1.0)
+    s = sliders[i]
+    s.set_val(min(max(s.val + sgn * mult, s.valmin), s.valmax))
+
+
+fig.canvas.mpl_connect('key_press_event', on_key)
+
+fig.text(0.36, 0.012,
+         '键盘：←→ X    ↑↓ Y    PgUp/PgDn Z    A/D 偏航    W/S 俯仰    Q/E 横滚'
+         '      Home 默认位姿    N 换解      （按住 Shift ×10，Ctrl ×0.1）',
+         fontsize=8, color='#718096', va='bottom')
 
 timer = fig.canvas.new_timer(interval=60)
 timer.add_callback(on_tick)
